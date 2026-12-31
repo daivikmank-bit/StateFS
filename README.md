@@ -9,7 +9,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python demo/serve.py          # live demo: open the printed address
 ```
 
-Measured results and their limits are in [RESULTS.md](RESULTS.md), and a comparison with the closest paper is in [docs/lancet.md](docs/lancet.md).
+Measured results and their limits are in [RESULTS.md](RESULTS.md), a draft report is in [docs/report.md](docs/report.md), and a comparison with the closest paper is in [docs/lancet.md](docs/lancet.md).
 
 ```python
 from statefs.cluster import LocalCluster

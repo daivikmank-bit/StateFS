@@ -16,12 +16,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class LocalCluster:
-    def __init__(self, root=None, scan_interval=0.0, observed=True, crash_at=None, timeout=1.0, rollback="selective"):
+    def __init__(self, root=None, scan_interval=0.0, observed=True, crash_at=None, timeout=1.0, rollback="selective",
+                 remote_store=False):
         self._tmp = None if root else tempfile.TemporaryDirectory(prefix="statefs-")
         self.root = Path(root or self._tmp.name)
         self.extra = ["--scan-interval", str(scan_interval), "--timeout", str(timeout), "--rollback", rollback]
         if not observed:
             self.extra.append("--no-observed-hash")
+        self.remote_store = remote_store  # nodes reach the store through the coordinator
         self.crash_at, self.port, self.procs = crash_at, 0, {}
         self.stop = threading.Event()
 
@@ -38,7 +40,7 @@ class LocalCluster:
 
     def _node(self, name):
         self.procs[name] = self._spawn("statefs.node", "--name", name, "--coord", f"127.0.0.1:{self.port}",
-                                       "--store", str(self.root / "store"), "--faults")
+                                       "--faults", *([] if self.remote_store else ["--store", str(self.root / "store")]))
 
     def _supervise(self):
         while not self.stop.wait(0.05):

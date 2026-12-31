@@ -20,15 +20,17 @@ def want():
 
 def one(seed, want):
     rng = random.Random(seed)
-    with LocalCluster(timeout=5) as c:  # a loaded machine must not look like a second crash
+    with LocalCluster(timeout=5, remote_store=seed % 2 == 1) as c:  # a loaded machine must not look like a second crash
         fs = c.client(verify=rng.random() < 0.5)
         inj = Injector(c, fs)
         steps = list(w2_research.script(fs, branches=3))
         ckpt, hit = rng.randrange(1, len(steps)), rng.randrange(3, len(steps))
         faults = rng.sample(["tamper", "crash", "revoke"], rng.choice([1, 1, 2]))  # two = F5
-        durable, wrong = set(), None
+        durable, wrong, waiting = set(), None, False
         for i, do in enumerate(steps):
             if i == hit:
+                if waiting:
+                    fs.snapshot_wait()
                 # Apply the faults, then compare what StateFS undid with the oracle.
                 d = fs.dump()
                 alive = [v for v in d["versions"] if v["status"] == "live"]
@@ -58,7 +60,11 @@ def one(seed, want):
                 wrong = (undone - expected, expected - undone)
             do()
             if i == ckpt:
-                fs.checkpoint()
+                if seed % 3:
+                    fs.checkpoint()
+                else:  # later steps run while it is being written
+                    fs.snapshot()
+                    waiting = True
                 durable |= {v["id"] for v in fs.dump()["versions"] if v["status"] == "live"}
         assert wrong == (set(), set()), (seed, faults, wrong, fs.dump()["recoveries"], fs._coord("status"))
         assert fs.read("answers/final") == want, (seed, faults)

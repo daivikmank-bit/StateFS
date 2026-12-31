@@ -2,9 +2,11 @@
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
-from .model import StateFSError, digest
+from . import rpc
+from .model import NodeDown, StateFSError, digest
 
 
 def _fsync_dir(path):
@@ -63,3 +65,31 @@ class Store:
 
     def manifest_ids(self):
         return sorted(int(p.stem) for p in self.manifests.glob("[0-9]*.json"))
+
+
+class RemoteStore:
+    """The coordinator's store over the network, for nodes on other machines. Blocking, like Store."""
+
+    def __init__(self, addr):
+        self.addr = addr
+
+    def _call(self, method, **args):
+        for wait in (0.1, 0.5, None):  # blobs are named by hash, so repeating a call is harmless
+            try:
+                return rpc.call(self.addr, method, timeout=60, **args)
+            except NodeDown:
+                if wait is None:
+                    raise
+                time.sleep(wait)  # the coordinator may be restarting
+
+    def put(self, data):
+        h = digest(data)
+        if not self._call("blob_has", h=h):
+            self._call("blob_put", data=data)
+        return h
+
+    def get(self, h):
+        data = self._call("blob_get", h=h)
+        if digest(data) != h:
+            raise StateFSError(f"checkpoint store returned bad bytes for {h}")
+        return data

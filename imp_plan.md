@@ -334,7 +334,7 @@ Nodes need no COMMIT or ABORT message, because the coordinator controls which st
 - Checking hashes is not enough: in audit mode an object can have good bytes that were computed from bad ones. So the coordinator also checks every `observed_hash` first.
 - `policy = recompute` objects are listed in the manifest without their bytes.
 
-**Stretch:** replace the pause with Chandy–Lamport snapshots and compare the pause times.
+**Without the pause:** `snapshot()` holds new steps back only while the coordinator lists the live versions, then saves them in the background. Chandy–Lamport markers are not needed: versions never change, and each step's reads and outputs are recorded in one transaction, so the database at any instant is a consistent cut. The epoch is checked again before the commit, and a recovery in between cancels the snapshot. Pause times are in [RESULTS.md](RESULTS.md).
 
 ### Orphans, worked through
 
@@ -395,21 +395,21 @@ StateFS/
     node.py          # object storage, hashing
     graph.py         # tainted(), I1 and I2 checks
     recovery.py      # mark, plan, baselines B1-B4
-    checkpoint.py    # blob store, manifests
+    checkpoint.py    # blob store (local or over the network), manifests
     monitor.py       # heartbeats, integrity scans
     kv.py            # KV segments, repair, save/load
     rpc.py           # asyncio streams + msgpack, length-prefixed
     cluster.py       # local processes, restarts
   apps/        llm.py  w1_chat.py  w1_kv.py  w2_research.py  w3_tools.py  w4_shared.py  __main__.py
   faults/      injector.py  scenarios.yaml
-  bench/       kv_crossover.py  recovery.py  overhead.py  plots.py
+  bench/       kv_crossover.py  recovery.py  overhead.py  pauses.py  real_llm.py  plots.py
   demo/        serve.py  index.html
-  docs/        lancet.md
+  docs/        lancet.md  report.md
   tests/       test_graph.py  test_checkpoint.py  test_recovery.py  test_kv.py  test_random_faults.py
-               test_workloads.py  test_deploy.py
+               test_workloads.py  test_deploy.py  containers.sh
   run_tests.sh       # the whole suite, in parallel
   RESULTS.md         # measurements
-  Dockerfile  docker-compose.yml   # not run yet
+  Dockerfile  docker-compose.yml
 ```
 
 | Need | Choice |
@@ -425,14 +425,12 @@ StateFS/
 
 ## 10. Week-by-week plan
 
-**Status (31 December 2026):** everything in this table is built and passes its gate on one machine, except:
+**Status (31 December 2026):** everything in this table is built and passes its gate, except where a person or other hardware is needed:
 
-- **Docker Compose (week 3):** the files are written but have never been run. The same commands are tested as plain processes.
-- **Real laptops (week 9):** not tried. Nodes can now advertise a host name, but every machine must also reach the checkpoint store's folder.
-- **Lancet (week 1):** compared from an AI-assisted reading. Someone on the team still has to read it.
-- **7-8B models (week 1):** the KV study covers Qwen2.5-1.5B only.
-- **Report (week 12):** not started.
-- **Stretch:** Chandy-Lamport snapshots are not built.
+- **Real laptops (week 9):** not tried. Nothing in the code should stand in the way: nodes need only the coordinator's address, and StateFS recovers from a killed node in Docker containers that share no storage (`tests/containers.sh`).
+- **7–8B models (week 1):** they do not fit on the development laptop. The KV study covers Qwen2.5-0.5B and 1.5B. On a GPU machine, run `bench/kv_crossover.py --device cuda --model Qwen/Qwen2.5-7B`.
+- **Lancet (week 1):** [docs/lancet.md](docs/lancet.md) compares the two from an AI's reading of the full paper. The team still has to read it.
+- **Report (week 12):** [docs/report.md](docs/report.md) is a full draft for the team to check and rewrite in its own words.
 
 | Week | Build | Gate |
 |---|---|---|
