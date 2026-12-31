@@ -3,6 +3,7 @@
 One client drives an application, and it runs one step at a time."""
 import functools
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import msgpack
 
@@ -17,21 +18,40 @@ class Step:
         self._fs, self.id, self.attempt = fs, sid, attempt
         self.key = f"step-{sid}"  # idempotency key: the same on every re-run
         self.reads, self.outputs = [], {}
+        self.open, self._expect = True, []
+
+    def _usable(self):
+        if not self.open:
+            raise StateFSError(f"step {self.id} has ended; its handle cannot be used")
 
     def get(self, obj, dep_type="data", span=(None, None)):
+        self._usable()
         if obj in self.outputs:
             return self.outputs[obj][0]
         vid, h, node, addr = self._fs._coord("resolve", object=obj, step=self.id)
         try:
-            data, seen = rpc.call(addr, "read", version=vid, expect=h, verify=self._fs.verify)
+            data = rpc.call(addr, "read", version=vid, expect=h, verify=self._fs.verify)
         except NodeDown as e:
             e.node = node
             raise
-        self.reads.append([vid, dep_type, seen, *span])
+        # Verify mode: the node just checked the hash. Audit mode: hash what arrived, in the background.
+        self.reads.append([vid, dep_type, h if self._fs.verify else self._fs._hasher.submit(digest, data), *span])
+        self._expect.append(h)
         return data
+
+    def observed(self):
+        """The reads, with every background hash finished."""
+        for r in self.reads:
+            if not isinstance(r[2], str):
+                r[2] = r[2].result()
+        return self.reads
+
+    def saw_bad_bytes(self):
+        return any(r[2] != h for r, h in zip(self.observed(), self._expect))
 
     def put(self, obj, data, kind="answer", policy="checkpoint"):
         """Buffered: outputs become visible together when the step commits."""
+        self._usable()
         if "@" in obj or not isinstance(data, bytes):
             raise StateFSError("object names cannot contain '@', and data must be bytes")
         self.outputs[obj] = (data, kind, policy)
@@ -42,6 +62,8 @@ class StateFS:
         self.addr, self.verify = tuple(addr), verify
         self.fns = {}
         self.executed = 0  # step functions run, including re-runs
+        self._hasher = ThreadPoolExecutor(1)
+        self._in_step = None  # name of the step function now running
         self._coord("new_client")
 
     def _coord(self, method, timeout=60, **args):
@@ -53,6 +75,11 @@ class StateFS:
             except NodeDown:
                 time.sleep(0.05)
         return rpc.call(self.addr, method, timeout=timeout, **args)
+
+    def _outside_step(self):
+        """State touched inside a step but not through its handle would be a dependency nobody records."""
+        if self._in_step:
+            raise StateFSError(f"step {self._in_step!r} used the client directly; use the step's own get and put")
 
     # ---- application API -----------------------------------------------
 
@@ -73,12 +100,13 @@ class StateFS:
 
     def read(self, obj):
         """Read outside a step, for final output only: it records no dependency."""
+        self._outside_step()
         while True:
             try:
                 s = Step(self, 1 << 62, 1)
                 vid, h, node, addr = self._coord("resolve", object=obj, step=s.id)
                 try:
-                    return rpc.call(addr, "read", version=vid, expect=h, verify=True)[0]
+                    return rpc.call(addr, "read", version=vid, expect=h, verify=True)
                 except NodeDown as e:
                     e.node = node
                     raise
@@ -86,6 +114,7 @@ class StateFS:
                 self._heal_after(e)
 
     def checkpoint(self):
+        self._outside_step()
         while True:
             try:
                 return self._coord("checkpoint")
@@ -94,6 +123,7 @@ class StateFS:
 
     def revoke(self, version, replacement=None):
         """F3: declare a version bad. Without a replacement, its dependents wait for `supply`."""
+        self._outside_step()
         self._coord("revoke", version=version)
         if replacement is None:
             return self.heal()
@@ -102,6 +132,7 @@ class StateFS:
 
     def supply(self, version, data):
         """Fill in a value that is in review, then re-run what was waiting for it."""
+        self._outside_step()
         while True:
             try:
                 node, inc = self._write(version.rsplit("@", 1)[0], version + "#supplied", data, True)
@@ -113,10 +144,12 @@ class StateFS:
 
     def scan(self):
         """Run an integrity scan and repair whatever it finds."""
+        self._outside_step()
         if self._coord("scan"):
             self.heal()
 
     def dump(self):
+        self._outside_step()
         return self._coord("dump")
 
     # ---- execution -----------------------------------------------------
@@ -128,6 +161,7 @@ class StateFS:
         return self._attempt(None, name, args, effect, body)
 
     def _attempt(self, sid, name, args, effect, body, replaying=False):
+        self._outside_step()
         while True:
             try:
                 sid, attempt = self._coord("begin", name=name, args=msgpack.packb(args), effect=effect, step=sid)
@@ -138,7 +172,7 @@ class StateFS:
                 continue
             s = Step(self, sid, attempt)
             try:
-                result = body(s)
+                result = self._call(name, body, s, effect)
                 while True:
                     try:
                         self._commit(s, effect)
@@ -162,6 +196,20 @@ class StateFS:
                 self._coord("abort", step=sid)
                 raise
 
+    def _call(self, name, body, s, effect):
+        self._in_step = name
+        try:
+            return body(s)
+        except Retryable:
+            raise
+        except Exception as e:
+            # Audit mode lets bad bytes through, and they may simply fail to parse.
+            if effect != "external" and s.saw_bad_bytes():
+                raise Corrupt(f"step {s.id} ({name}) read bad bytes: {e!r}") from e
+            raise
+        finally:
+            self._in_step, s.open = None, False
+
     def _write(self, obj, vid, data, durable):
         node, addr = self._coord("where", object=obj)
         try:
@@ -175,7 +223,7 @@ class StateFS:
         for obj, (data, kind, policy) in s.outputs.items():
             node, inc = self._write(obj, version_id(obj, s.id, s.attempt), data, effect == "input")
             outs.append([obj, kind, policy, digest(data), len(data), node, inc])
-        for obj, vid in self._coord("commit", step=s.id, reads=s.reads, outputs=outs).items():
+        for obj, vid in self._coord("commit", step=s.id, reads=s.observed(), outputs=outs).items():
             self._write(obj, vid, s.outputs[obj][0], False)
 
     def _heal_after(self, e):
@@ -183,6 +231,7 @@ class StateFS:
 
     def heal(self, suspect=None, check=False):
         """Recover until the coordinator reports a verified state."""
+        self._outside_step()
         for _ in range(50):
             todo = self._coord("heal", timeout=120, suspect=suspect, check=check)
             suspect, check = None, False

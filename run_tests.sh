@@ -8,6 +8,10 @@ part graph tests/test_graph.py
 part kv tests/test_kv.py
 part checkpoint tests/test_checkpoint.py
 part recovery tests/test_recovery.py
+part deploy tests/test_deploy.py
+part kvfaults tests/test_workloads.py -k "random_kv"
+part baselines tests/test_workloads.py -k "baseline"
+part workloads tests/test_workloads.py -k "not random_kv and not baseline"
 for k in 0 1 2 3; do
   ids=$(i=$k; while [ $i -lt 100 ]; do echo "tests/test_random_faults.py::test_random_faults[$i]"; i=$((i + 4)); done)
   part "faults$k" $ids

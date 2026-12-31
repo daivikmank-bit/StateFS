@@ -1,0 +1,34 @@
+# docker compose up --build -d coordinator inference retrieval tools
+# docker compose run --rm app
+#
+# Every container shares one checkpoint volume. A node that dies or is fenced exits, and is restarted empty.
+x-node: &node
+  build: .
+  restart: always
+  depends_on: [coordinator]
+  volumes: [store:/store]
+
+services:
+  coordinator:
+    build: .
+    restart: always
+    command: python -m statefs.coordinator --db /data/meta.db --store /store --host 0.0.0.0 --port 7000 --timeout 2 --scan-interval 5
+    volumes: [store:/store, meta:/data]
+  inference:
+    <<: *node
+    command: python -m statefs.node --name inference --advertise inference --coord coordinator:7000 --store /store --host 0.0.0.0
+  retrieval:
+    <<: *node
+    command: python -m statefs.node --name retrieval --advertise retrieval --coord coordinator:7000 --store /store --host 0.0.0.0
+  tools:
+    <<: *node
+    command: python -m statefs.node --name tools --advertise tools --coord coordinator:7000 --store /store --host 0.0.0.0
+  app:
+    build: .
+    profiles: [app]
+    depends_on: [inference, retrieval, tools]
+    command: python -m apps w2 --coord coordinator:7000
+
+volumes:
+  store:
+  meta:

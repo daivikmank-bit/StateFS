@@ -32,10 +32,9 @@ class Node:
         if version not in self.objects:
             raise Corrupt(f"{self.name} does not hold {version}")
         data = self.objects[version]
-        observed = digest(data)
-        if verify and observed != expect:
+        if verify and digest(data) != expect:
             raise Corrupt(version)
-        return [data, observed]
+        return data  # in audit mode the client hashes what it received, off the read path
 
     async def rpc_scan(self, items):
         return await asyncio.to_thread(self._bad, items)
@@ -62,12 +61,12 @@ class Node:
             raise StateFSError("fault injection is disabled")
         self.objects[version] = data
 
-    async def run(self, host, port):
+    async def run(self, host, port, advertise=None):
         server = await rpc.serve(self, host, port)
         port = server.sockets[0].getsockname()[1]
         while self.incarnation is None:
             try:
-                self.incarnation = await rpc.acall(self.coord, "register", name=self.name, host=host, port=port)
+                self.incarnation = await rpc.acall(self.coord, "register", name=self.name, host=advertise or host, port=port)
             except NodeDown:
                 await asyncio.sleep(0.1)
         while True:
@@ -86,10 +85,11 @@ def main():
     p.add_argument("--store", required=True)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=0)
+    p.add_argument("--advertise", help="host name other machines use to reach this node, if not --host")
     p.add_argument("--faults", action="store_true", help="allow the fault injector to change memory")
     a = p.parse_args()
     host, port = a.coord.rsplit(":", 1)
-    asyncio.run(Node(a.name, (host, int(port)), a.store, a.faults).run(a.host, a.port))
+    asyncio.run(Node(a.name, (host, int(port)), a.store, a.faults).run(a.host, a.port, a.advertise))
 
 
 if __name__ == "__main__":

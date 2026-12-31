@@ -37,6 +37,33 @@ def mark(db, roots_bad, lost, revoked, missing):
     return dead
 
 
+ROLLBACKS = ("selective", "restart", "recompute", "log-replay", "checkpoint")
+
+
+def widen(db, how, roots_bad, lost, revoked, missing, manifests, supplied=()):
+    """Baselines B1-B4: what a coarser system undoes on top of the affected set.
+
+    Returns (versions to undo, versions to rebuild in place). External inputs, including values a person
+    supplied, are always kept, as every baseline can ingest them again. Each baseline is given StateFS's own diagnosis, which favours it."""
+    if how == "selective":
+        return set(), set()
+    rows = db.execute(f"""SELECT v.id, v.step, v.kind, v.policy FROM version v JOIN step s ON s.id = v.step
+                          WHERE v.status IN {ALIVE} AND s.effect != 'input'""")
+    rows = [r for r in rows if r["id"] not in supplied]
+    dead = graph.tainted(edges(db), roots_bad, lost, revoked) & alive(db)
+    if how == "restart":  # B1
+        return {r["id"] for r in rows}, set()
+    if how == "recompute":  # B2: keep the conversation, rebuild the rest
+        kv = {r["id"] for r in rows if r["policy"] == "recompute"}
+        return {r["id"] for r in rows if r["kind"] != "turn"} - kv, kv
+    if how == "log-replay":  # B3: saved outputs before the first affected step, re-run from there
+        steps = {r["id"]: r["step"] for r in db.execute("SELECT id, step FROM version")}
+        cut = min((steps[v] for v in dead | missing), default=None)
+        return {r["id"] for r in rows if cut is not None and r["step"] >= cut}, set()
+    keep = next((m for m in manifests() if not m & dead), set())  # B4: the newest checkpoint without bad state
+    return {r["id"] for r in rows} - keep, set()
+
+
 def unresolved(db, step):
     """Objects this step once produced that currently have no readable version."""
     return {r[0] for r in db.execute(

@@ -16,10 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class LocalCluster:
-    def __init__(self, root=None, scan_interval=0.0, observed=True, crash_at=None, timeout=1.0):
+    def __init__(self, root=None, scan_interval=0.0, observed=True, crash_at=None, timeout=1.0, rollback="selective"):
         self._tmp = None if root else tempfile.TemporaryDirectory(prefix="statefs-")
         self.root = Path(root or self._tmp.name)
-        self.extra = ["--scan-interval", str(scan_interval), "--timeout", str(timeout)]
+        self.extra = ["--scan-interval", str(scan_interval), "--timeout", str(timeout), "--rollback", rollback]
         if not observed:
             self.extra.append("--no-observed-hash")
         self.crash_at, self.port, self.procs = crash_at, 0, {}

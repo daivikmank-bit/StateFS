@@ -4,3 +4,5 @@ hypothesis==6.179.0
 torch==2.16.0
 transformers==5.27.1
 safetensors==0.8.0
+pyyaml==6.0.5
+matplotlib==3.11.2

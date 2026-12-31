@@ -4,9 +4,12 @@ Dependency-aware selective rollback for LLM agent state. When state is lost, cor
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-./run_tests.sh                          # whole suite, about 30 s
+./run_tests.sh                          # whole suite, under a minute
 .venv/bin/python bench/kv_crossover.py  # tiny random model: checks the harness only
+.venv/bin/python demo/serve.py          # live demo: open the printed address
 ```
+
+Measured results and their limits are in [RESULTS.md](RESULTS.md), and a comparison with the closest paper is in [docs/lancet.md](docs/lancet.md).
 
 ```python
 from statefs.cluster import LocalCluster

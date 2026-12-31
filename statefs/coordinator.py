@@ -25,7 +25,7 @@ def crash_point(name):
 
 
 class Coordinator:
-    def __init__(self, db_path, store, scan_interval=0.0, timeout=1.0, observed=True):
+    def __init__(self, db_path, store, scan_interval=0.0, timeout=1.0, observed=True, rollback="selective"):
         self.db = sqlite3.connect(db_path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -33,9 +33,11 @@ class Coordinator:
         self.db.executescript(SCHEMA)
         self.store = Store(store)
         self.observed = observed  # False = baseline B5
+        self.rollback = rollback  # anything but "selective" is a baseline: see recovery.widen
         self.lock = asyncio.Lock()  # one checkpoint or recovery at a time
         self.corrupt, self.lost, self.revoked = set(), set(), set()  # faults not yet handled
         self.audit_hit = False
+        self.supplied = set()  # only the baselines need this, so it is not kept across a restart
         # name -> dict(addr, incarnation, seen, state = up | down | empty)
         self.nodes = {r["name"]: dict(addr=(r["host"], r["port"]), incarnation=r["incarnation"],
                                       seen=time.monotonic(), state="up")
@@ -63,6 +65,11 @@ class Coordinator:
             if i not in known:
                 self.db.execute("INSERT INTO checkpoint VALUES(?,?,?)", (i, self.store.read_manifest(i)[1], time.time()))
 
+    def _manifests(self):
+        """Version ids in each checkpoint, newest first."""
+        for i in reversed(self.store.manifest_ids()):
+            yield {v["id"] for v in self.store.read_manifest(i)[0]["versions"]}
+
     def held_by(self, node, status="live"):
         return [list(r) for r in self.db.execute(
             "SELECT id, hash, policy FROM version WHERE node=? AND status=?", (node, status))]
@@ -75,6 +82,8 @@ class Coordinator:
 
     async def rpc_register(self, name, host, port):
         """A registering process always has empty memory, so any earlier one is gone."""
+        if self.nodes.get(name, {}).get("state") == "up":
+            self.monitor.detected[name] = time.time()  # restarted before its heartbeats were missed
         epoch = self.bump_epoch()
         self.db.execute("INSERT OR REPLACE INTO node VALUES(?,?,?,?)", (name, host, port, epoch))
         state = "empty" if self.one("SELECT 1 FROM version WHERE node=? AND status='live'", name) else "up"
@@ -205,7 +214,7 @@ class Coordinator:
             crash_point("before_prepare")
             names = list(self.nodes)
             replies = await asyncio.gather(*(
-                rpc.acall(self.nodes[n]["addr"], "prepare", timeout=30, items=self.held_by(n)) for n in names),
+                self.monitor.ask(n, "prepare", 30, items=self.held_by(n)) for n in names),
                 return_exceptions=True)
             for n, r in zip(names, replies):
                 if isinstance(r, NodeDown):
@@ -213,7 +222,8 @@ class Coordinator:
                 elif isinstance(r, Exception):
                     raise r
                 else:
-                    self.corrupt.update(r)
+                    for v in r:
+                        self.monitor.corrupt(v)
             if self.faults_pending():
                 raise Recovering("checkpoint aborted: PREPARE found a fault")
             crash_point("after_prepare")
@@ -252,6 +262,7 @@ class Coordinator:
             vid = version_id(r["object"], r["step"], attempt)
             db.execute("INSERT INTO version VALUES(?,?,?,?,?,?,?,?,'checkpoint','live')",
                        (vid, r["object"], r["kind"], node, hash, size, r["step"], attempt))
+        self.supplied.add(vid)
         self.corrupt.add(vid)  # the node lacks these bytes: recovery loads them from the store
 
     async def rpc_heal(self, suspect=None, check=False):
@@ -308,11 +319,13 @@ class Coordinator:
                 bad |= {r[0] for r in self.db.execute("SELECT child FROM dep WHERE parent=?", (v,))}
         with self.tx() as db:
             before = len(recovery.alive(db))
-            dead = recovery.mark(db, bad, lost, revoked, missing)
+            wide, rebuild = recovery.widen(db, self.rollback, bad, lost, revoked, missing, self._manifests, self.supplied)
+            dead = recovery.mark(db, bad, lost | wide, revoked, missing | rebuild)
             db.execute("INSERT INTO recovery VALUES(?,?)", (epoch, json.dumps({
                 "start": start, "nodes": gone, "corrupt": sorted(corrupt), "bad_reads": sorted(bad),
                 "lost": sorted(lost), "revoked": sorted(revoked), "missing": sorted(missing),
-                "dead": sorted(dead), "alive_before": before})))
+                "dead": sorted(dead), "alive_before": before,
+                "detected": {k: self.monitor.detected[k] for k in [*gone, *corrupt] if k in self.monitor.detected}})))
         # RESTORE
         try:
             for n in gone:
@@ -320,7 +333,7 @@ class Coordinator:
             for v in restore:
                 r = self.one("SELECT hash, node, status FROM version WHERE id=?", v)
                 if r["status"] == "live" and r["node"] not in gone:
-                    await rpc.acall(self.nodes[r["node"]]["addr"], "load", timeout=30, items=[[v, r["hash"]]])
+                    await self.monitor.ask(r["node"], "load", 30, items=[[v, r["hash"]]])
         except NodeDown:
             pass  # died again; the monitor or the VERIFY scan will report it
         # Anything still wrong is found again by VERIFY.
@@ -333,7 +346,7 @@ class Coordinator:
                 raise StateFSError(f"no replacement for node {name}")
             await asyncio.sleep(0.02)
         n = self.nodes[name]
-        await rpc.acall(n["addr"], "load", timeout=60, items=[i[:2] for i in self.held_by(name)])
+        await self.monitor.ask(name, "load", 60, items=[i[:2] for i in self.held_by(name)])
         if self.nodes[name] is n:
             n["state"] = "up"
 
@@ -348,7 +361,7 @@ class Coordinator:
 
 
 async def run(a):
-    c = Coordinator(a.db, a.store, a.scan_interval, a.timeout, not a.no_observed_hash)
+    c = Coordinator(a.db, a.store, a.scan_interval, a.timeout, not a.no_observed_hash, a.rollback)
     server = await rpc.serve(c, a.host, a.port)
     print(server.sockets[0].getsockname()[1], flush=True)
     await c.monitor.run()
@@ -363,6 +376,7 @@ def main():
     p.add_argument("--timeout", type=float, default=1.0, help="seconds without a heartbeat before a node is dead")
     p.add_argument("--scan-interval", type=float, default=0.0, help="seconds between integrity scans; 0 = on request")
     p.add_argument("--no-observed-hash", action="store_true", help="baseline B5")
+    p.add_argument("--rollback", choices=recovery.ROLLBACKS, default="selective", help="baselines B1-B4")
     asyncio.run(run(p.parse_args()))
 
 
