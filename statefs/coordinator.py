@@ -37,6 +37,7 @@ class Coordinator:
         self.lock = asyncio.Lock()  # one checkpoint or recovery at a time
         self.corrupt, self.lost, self.revoked = set(), set(), set()  # faults not yet handled
         self.audit_hit = False
+        self.snapshot = None  # the task of the latest pause-free checkpoint
         self.supplied = set()  # only the baselines need this, so it is not kept across a restart
         # name -> dict(addr, incarnation, seen, state = up | down | empty)
         self.nodes = {r["name"]: dict(addr=(r["host"], r["port"]), incarnation=r["incarnation"],
@@ -57,6 +58,10 @@ class Coordinator:
     def bump_epoch(self):
         self.db.execute("INSERT INTO meta VALUES('epoch',1) ON CONFLICT(key) DO UPDATE SET value=value+1")
         return self.one("SELECT value FROM meta WHERE key='epoch'")[0]
+
+    def epoch(self):
+        r = self.one("SELECT value FROM meta WHERE key='epoch'")
+        return r[0] if r else 0
 
     def _adopt_manifests(self):
         """A crash after the rename but before the database row: the checkpoint counts."""
@@ -203,35 +208,69 @@ class Coordinator:
                 if time.monotonic() > deadline:
                     raise StateFSError("checkpoint aborted: a step is still running")
                 await asyncio.sleep(0.02)
-            # Good bytes computed from bad input pass a hash check, so look at reads too.
-            self.audit_hit |= bool(recovery.bad_reads(self.db))
-            if self.faults_pending() or self.one("SELECT 1 FROM step WHERE status='replay'"):
-                raise Recovering("checkpoint aborted: a fault is pending")
-            ckpt = (self.one("SELECT MAX(id) FROM checkpoint")[0] or 0) + 1
-            entries = [dict(r) for r in self.db.execute(
-                "SELECT id, hash, node, policy, size FROM version WHERE status='live' ORDER BY step, id")]
-            recovery.check_closed(self.db)  # all live versions are listed, so this gives I3
-            crash_point("before_prepare")
-            names = list(self.nodes)
-            replies = await asyncio.gather(*(
-                self.monitor.ask(n, "prepare", 30, items=self.held_by(n)) for n in names),
-                return_exceptions=True)
-            for n, r in zip(names, replies):
-                if isinstance(r, NodeDown):
-                    self.monitor.down(n)
-                elif isinstance(r, Exception):
-                    raise r
-                else:
-                    for v in r:
-                        self.monitor.corrupt(v)
-            if self.faults_pending():
-                raise Recovering("checkpoint aborted: PREPARE found a fault")
-            crash_point("after_prepare")
-            h = self.store.write_manifest(ckpt, entries, lambda: crash_point("before_rename"))
-            crash_point("after_rename")
-            self.db.execute("INSERT INTO checkpoint VALUES(?,?,?)", (ckpt, h, time.time()))
-            crash_point("after_commit")
-            return ckpt
+            if self.snapshot:
+                await asyncio.wait([self.snapshot])
+            return await self._persist(self._cut())
+
+    def _cut(self):
+        """One instant of the database. It is a consistent cut on its own: versions never change, and a
+        step's reads and outputs are recorded together, so every listed version has its parents (I3)."""
+        # Good bytes computed from bad input pass a hash check, so look at reads too.
+        self.audit_hit |= bool(recovery.bad_reads(self.db))
+        if self.faults_pending() or self.one("SELECT 1 FROM step WHERE status='replay'"):
+            raise Recovering("checkpoint aborted: a fault is pending")
+        recovery.check_closed(self.db)
+        return {"id": (self.one("SELECT MAX(id) FROM checkpoint")[0] or 0) + 1, "epoch": self.epoch(),
+                "entries": [dict(r) for r in self.db.execute(
+                    "SELECT id, hash, node, policy, size FROM version WHERE status='live' ORDER BY step, id")],
+                "items": {n: self.held_by(n) for n in self.nodes}}
+
+    async def _persist(self, cut):
+        """PREPARE on every node, then commit the manifest."""
+        crash_point("before_prepare")
+        replies = await asyncio.gather(*(self.monitor.ask(n, "prepare", 30, items=items)
+                                         for n, items in cut["items"].items()), return_exceptions=True)
+        for n, r in zip(cut["items"], replies):
+            if isinstance(r, NodeDown):
+                self.monitor.down(n)
+            elif isinstance(r, Exception):
+                raise r
+            else:
+                for v in r:
+                    self.monitor.corrupt(v)
+        # A recovery since the cut may have undone versions in it, and always changes the epoch.
+        if self.faults_pending() or self.epoch() != cut["epoch"]:
+            raise Recovering("checkpoint aborted: a fault was found during PREPARE")
+        crash_point("after_prepare")
+        h = self.store.write_manifest(cut["id"], cut["entries"], lambda: crash_point("before_rename"))
+        crash_point("after_rename")
+        self.db.execute("INSERT INTO checkpoint VALUES(?,?,?)", (cut["id"], h, time.time()))
+        crash_point("after_commit")
+        return cut["id"]
+
+    async def rpc_snapshot(self):
+        """A checkpoint that does not stop the application: only the cut excludes other work."""
+        async with self.lock:
+            if self.snapshot and not self.snapshot.done():
+                raise StateFSError("a snapshot is already running")
+            self.snapshot = asyncio.create_task(self._persist(self._cut()))
+            self.snapshot.add_done_callback(lambda task: task.exception())  # reported by snapshot_result
+
+    async def rpc_snapshot_result(self):
+        if not self.snapshot:
+            raise Recovering("no snapshot is running")  # the coordinator restarted
+        return await asyncio.shield(self.snapshot)
+
+    # ---- checkpoint store for nodes that cannot reach its folder --------
+
+    async def rpc_blob_has(self, h):
+        return self.store.has(h)
+
+    async def rpc_blob_put(self, data):
+        return await asyncio.to_thread(self.store.put, data)
+
+    async def rpc_blob_get(self, h):
+        return await asyncio.to_thread(self.store.get, h)
 
     async def rpc_checkpoints(self):
         return [r[0] for r in self.db.execute("SELECT id FROM checkpoint ORDER BY id")]

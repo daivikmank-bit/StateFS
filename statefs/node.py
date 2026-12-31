@@ -4,13 +4,13 @@ import asyncio
 import os
 
 from . import rpc
-from .checkpoint import Store
+from .checkpoint import RemoteStore, Store
 from .model import Corrupt, NodeDown, StateFSError, digest
 
 
 class Node:
     def __init__(self, name, coord, store, faults=False, heartbeat=0.2):
-        self.name, self.coord, self.store = name, coord, Store(store)
+        self.name, self.coord, self.store = name, coord, Store(store) if store else RemoteStore(coord)
         self.faults, self.heartbeat = faults, heartbeat
         self.objects = {}
         self.incarnation = None
@@ -82,7 +82,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--name", required=True)
     p.add_argument("--coord", required=True, help="host:port")
-    p.add_argument("--store", required=True)
+    p.add_argument("--store", help="checkpoint store folder; without it, blobs go through the coordinator")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=0)
     p.add_argument("--advertise", help="host name other machines use to reach this node, if not --host")

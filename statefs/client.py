@@ -121,6 +121,24 @@ class StateFS:
             except Retryable:
                 self.heal()
 
+    def snapshot(self):
+        """Start a checkpoint of the state as it is now and return at once; steps can run meanwhile."""
+        self._outside_step()
+        while True:
+            try:
+                return self._coord("snapshot")
+            except Retryable:
+                self.heal()
+
+    def snapshot_wait(self):
+        """Wait for `snapshot`. If a fault aborted it, recover and take an ordinary checkpoint instead."""
+        self._outside_step()
+        try:
+            return self._coord("snapshot_result")
+        except Retryable:
+            self.heal()
+            return self.checkpoint()
+
     def revoke(self, version, replacement=None):
         """F3: declare a version bad. Without a replacement, its dependents wait for `supply`."""
         self._outside_step()

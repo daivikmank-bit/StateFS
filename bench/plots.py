@@ -79,19 +79,21 @@ def observed(data):
     save(fig, "observed_hash.png")
 
 
-def crossover(data):
-    fig, ax = plt.subplots(figsize=(5, 3.4))
-    x = [int(r["tokens"]) for r in data]
-    for key, label, color, marker in (("f_full", "Save the whole cache", "#257de0", "o"),
-                                      ("f_incremental", "Save only new tokens", "#f47230", "s")):
-        ax.plot(x, [float(r[key]) if r[key] != "never" else float("nan") for r in data], "-", color=color, marker=marker,
-                ms=8, lw=2, mec="white", mew=1.5, label=label)
-    ax.set_xscale("log", base=2)
-    ax.set_xticks(x, [f"{v:,}" for v in x])
-    ax.set(xlabel="Tokens in the cache", ylabel="Break-even failures per interval", ylim=(0, None))
-    ax.set_title(f"{data[0]['model']} on {data[0]['device']}: checkpoint above the line,\nrecompute below it", fontsize=10)
-    ax.tick_params(length=0, which="both")
-    ax.legend(frameon=False)
+def crossover(models):
+    fig, axes = plt.subplots(1, len(models), figsize=(4.6 * len(models), 3.4), sharey=True, squeeze=False)
+    for ax, data in zip(axes[0], models):
+        x = [int(r["tokens"]) for r in data]
+        for key, label, color, marker in (("f_full", "Save the whole cache", "#257de0", "o"),
+                                          ("f_incremental", "Save only new tokens", "#f47230", "s")):
+            ax.plot(x, [float(r[key]) if r[key] != "never" else float("nan") for r in data], "-", color=color,
+                    marker=marker, ms=8, lw=2, mec="white", mew=1.5, label=label)
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(x, [f"{v:,}" for v in x])
+        ax.set(xlabel="Tokens in the cache", ylim=(0, None))
+        ax.set_title(f"{data[0]['model'].split('/')[-1]} on {data[0]['device']}", fontsize=10)
+        ax.tick_params(length=0, which="both")
+    axes[0][0].set_ylabel("Break-even failures per interval")
+    axes[0][0].legend(frameon=False)
     save(fig, "kv_crossover.png")
 
 
@@ -100,6 +102,6 @@ if __name__ == "__main__":
     if kept:
         work_kept(kept)
         observed(kept)
-    kv = rows("kv_crossover_qwen1.5b_mps.csv") or rows("kv_crossover.csv")
+    kv = [r for r in (rows("kv_crossover_qwen0.5b_mps.csv"), rows("kv_crossover_qwen1.5b_mps.csv")) if r]
     if kv:
         crossover(kv)

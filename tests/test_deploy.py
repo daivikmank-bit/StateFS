@@ -27,7 +27,7 @@ def test_processes_started_by_hand(tmp_path):
                       stdout=subprocess.PIPE, text=True)
         addr = f"localhost:{int(coord.stdout.readline())}"
         for name in ("inference", "retrieval", "tools"):
-            start("statefs.node", "--name", name, "--advertise", "localhost", "--coord", addr, "--store", store,
+            start("statefs.node", "--name", name, "--advertise", "localhost", "--coord", addr,
                   "--host", "0.0.0.0")
         out = subprocess.run([sys.executable, "-m", "apps", "w2", "--coord", addr], cwd=ROOT, capture_output=True,
                              text=True, timeout=60)
