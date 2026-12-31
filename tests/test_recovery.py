@@ -79,6 +79,23 @@ def test_frozen_node_is_fenced(cluster):
     assert fs.read("answers/final") == out
 
 
+@pytest.mark.parametrize("during", ["scan", "checkpoint"])
+def test_freeze_is_noticed_while_the_coordinator_waits_on_the_node(during):
+    """A scan or PREPARE that waits for a frozen node must not delay heartbeat detection."""
+    with LocalCluster(scan_interval=0.1 if during == "scan" else 0, timeout=1.0) as c:
+        fs = c.client()
+        out = w2_research.run(fs)
+        Injector(c, fs).freeze("tools")
+        start = time.time()
+        if during == "checkpoint":
+            fs.checkpoint()
+        while not (at := fs._coord("status")["detected"].get("tools")):
+            assert time.time() - start < 5, "freeze was not detected"
+            time.sleep(0.02)
+        assert at - start < 3
+        assert fs.read("answers/final") == out and time.time() - start < 10
+
+
 def test_verify_mode_stops_bad_bytes(cluster):
     fs = cluster.client()
     out = w2_research.run(fs)

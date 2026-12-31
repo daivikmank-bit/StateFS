@@ -1,0 +1,18 @@
+# What bench/recovery.py runs. Every condition is repeated with the same seeds for every system.
+#
+# fault: tamper (F1) | crash (F2) | revoke (F3), at a random point.
+# target: the object to hit. Default: a random object that a step produced.
+# delay: steps that run between tampering and the scan that finds it.
+# W2 always has 25 produced steps, so only its shape changes with the number of branches.
+
+systems: [statefs, restart, log-replay, checkpoint, no-observed-hash]
+checkpoint_every: 8     # steps
+scenarios:
+  - {name: branching, workload: w2, vary: {branches: [1, 2, 4, 8]}, faults: [tamper, crash, revoke], delay: 4}
+  # Only a chat has turns to keep, so elsewhere "recompute" (B2) is the same as "restart" (B1).
+  - {name: linear_chat, workload: w1, faults: [tamper, crash, revoke], delay: 4,
+     systems: [statefs, restart, recompute, log-replay, checkpoint, no-observed-hash]}
+  - {name: shared_document, workload: w4, params: {readers: 4}, faults: [tamper, crash, revoke], delay: 4}
+  # Observed hashes can only help if a good copy exists: otherwise the object is lost and every reader goes.
+  - {name: detection_delay, workload: w4, params: {readers: 8}, target: docs/shared, vary: {delay: [0, 4, 8]},
+     faults: [tamper], systems: [statefs, no-observed-hash]}

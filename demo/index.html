@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StateFS demo</title>
+<style>
+:root { color-scheme: light dark;
+  --page: light-dark(#f9f9f9, #0b0b0b); --surface: light-dark(#fff, #191919); --ink: light-dark(#191919, #efefef);
+  --ink2: light-dark(#666, #9c9c9c); --line: light-dark(#e2e2e2, #333); --edge: light-dark(#b8b8b8, #555);
+  --good: #0aac23; --undone: #f18a59; --bad: #dc3c3d; --s1: light-dark(#257de0, #338ced); --s2: light-dark(#f47230, #e76624); }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 20px 24px; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; } h2 { font-size: 15px; margin: 0 0 8px; }
+button { font: inherit; padding: 6px 16px; border: 0; border-radius: 6px; background: var(--s1); color: #fff; cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.scene { color: var(--ink2); }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+section { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+.side { display: grid; gap: 16px; }
+.key { display: flex; gap: 16px; flex-wrap: wrap; color: var(--ink2); font-size: 13px; margin-bottom: 8px; }
+.key i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; }
+.scroll { overflow-x: auto; }
+svg text { fill: var(--ink); font: 12px system-ui, sans-serif; } svg .sub { fill: var(--ink2); font-size: 11px; }
+ol { margin: 0; padding-left: 20px; } li { margin-bottom: 6px; color: var(--ink2); } li:last-child { color: var(--ink); }
+table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 3px 0 3px 8px; border-bottom: 1px solid var(--line); font-weight: 400; }
+th { color: var(--ink2); } th:first-child, td:first-child { text-align: left; padding-left: 0; }
+p { margin: 0 0 8px; color: var(--ink2); font-size: 13px; }
+</style>
+</head>
+<body>
+<header><h1>StateFS</h1><button id="start">Start</button><span class="scene" id="scene" aria-live="polite">Ready</span></header>
+<main>
+  <section>
+    <h2>Dependency graph</h2>
+    <div class="key"><span><i style="background:var(--good)"></i>✓ valid</span>
+      <span><i style="background:var(--bad)"></i>✕ tampered</span>
+      <span><i style="background:var(--undone)"></i>↺ undone by the last recovery</span></div>
+    <div class="scroll" id="graph"><p>Press Start to run the agent.</p></div>
+  </section>
+  <div class="side">
+    <section><h2>What is happening</h2><ol id="log"></ol></section>
+    <section id="cmp" hidden><h2>LLM calls repeated after the tampering</h2><div id="bars"></div></section>
+    <section id="xo" hidden><h2>KV cache: checkpoint or recompute?</h2><p id="xonote"></p><div class="scroll"><table id="xotable"></table></div></section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id), NODE = {inference: 'Inference node', retrieval: 'Retrieval node', tools: 'Tool node'};
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+let last = '';
+
+function draw(s) {
+  const undone = new Set(s.undone.map(v => v.split('@')[0]));  // by the most recent recovery
+  const newest = {};
+  s.versions.forEach(v => { newest[v.object] = v; });
+  const objs = Object.values(newest), byId = Object.fromEntries(s.versions.map(v => [v.id, v.object]));
+  if (!objs.length) return;
+  const parents = {};
+  s.deps.forEach(d => { const c = byId[d.child], p = byId[d.parent]; if (c && p) (parents[c] ??= new Set()).add(p); });
+  const depth = {}, level = o => depth[o] ??= 1 + Math.max(-1, ...[...(parents[o] || [])].map(level));
+  objs.forEach(v => level(v.object));
+  const cols = [];
+  objs.sort((a, b) => a.step - b.step).forEach(v => (cols[depth[v.object]] ??= []).push(v));
+  const W = 116, H = 40, GX = 40, GY = 24, rows = Math.max(...cols.map(c => c.length)), pos = {};
+  const height = rows * (H + GY), width = cols.length * (W + GX) - GX;
+  cols.forEach((c, x) => c.forEach((v, y) => { pos[v.object] = [x * (W + GX) + 1, (y + .5) * height / c.length - H / 2]; }));
+  const tampered = new Set(s.tampered.map(v => byId[v]));
+  let g = '';
+  for (const [c, ps] of Object.entries(parents)) for (const p of ps) {
+    const [x1, y1] = pos[p], [x2, y2] = pos[c], a = x1 + W, m = (a + x2) / 2;
+    g += `<path d="M${a} ${y1 + H / 2}C${m} ${y1 + H / 2} ${m} ${y2 + H / 2} ${x2} ${y2 + H / 2}" fill="none" stroke="var(--edge)" stroke-width="1.5"/>`;
+  }
+  for (const v of objs) {
+    const [x, y] = pos[v.object];
+    const [color, mark, word] = tampered.has(v.object) ? ['--bad', '✕', 'tampered'] : undone.has(v.object) ? ['--undone', '↺', 'undone, then re-run'] : ['--good', '✓', 'valid'];
+    g += `<g><title>${esc(v.id)}: ${word}. ${NODE[v.node]}</title><rect x="${x}" y="${y}" width="${W}" height="${H}" rx="6" fill="var(--surface)" stroke="var(${color})" stroke-width="2"/>`
+      + `<rect x="${x}" y="${y}" width="8" height="${H}" rx="4" fill="var(${color})"/><text x="${x + 16}" y="${y + 17}">${esc(v.object)}</text>`
+      + `<text class="sub" x="${x + 16}" y="${y + 32}">${mark} ${v.node}</text></g>`;
+  }
+  if (g !== last) $('graph').innerHTML = `<svg role="img" aria-label="Dependency graph of ${objs.length} objects" viewBox="0 0 ${width + 2} ${height}" style="display:block;width:100%;min-width:${Math.min(width + 2, 640)}px;max-width:${width + 2}px">${last = g}</svg>`;
+}
+
+function compare(c) {
+  $('cmp').hidden = !c;
+  if (!c) return;
+  const max = Math.max(...Object.values(c));
+  $('bars').innerHTML = '<svg width="306" height="68" role="img" aria-label="LLM calls repeated">' + Object.entries(c).map(([k, n], i) =>
+    `<g><title>${esc(k)}: ${n} calls</title><text x="0" y="${i * 34 + 20}">${esc(k)}</text><rect x="80" y="${i * 34 + 6}" width="${190 * n / max}" height="20" rx="4" fill="var(${i ? '--s2' : '--s1'})"/>`
+    + `<rect x="80" y="${i * 34 + 6}" width="4" height="20" fill="var(${i ? '--s2' : '--s1'})"/><text x="${86 + 190 * n / max}" y="${i * 34 + 20}">${n}</text></g>`).join('') + '</svg>';
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch('/state')).json();
+    draw(s); compare(s.comparison);
+    $('scene').textContent = s.scene;
+    $('start').disabled = s.running; $('start').textContent = s.comparison ? 'Run again' : 'Start';
+    $('log').innerHTML = s.log.map(l => `<li>${esc(l)}</li>`).join('');
+    $('xo').hidden = !(s.comparison && $('xotable').rows.length);
+  } catch { $('scene').textContent = 'The demo server is not answering'; }
+  setTimeout(poll, 200);
+}
+$('start').onclick = async () => { $('start').disabled = true; await fetch('/start', {method: 'POST'}); };
+fetch('/crossover').then(r => r.json()).then(rows => {
+  if (!rows.length) return;
+  $('xonote').textContent = `${rows[0].model} on ${rows[0].device}. Checkpointing pays off only above this many failures per checkpoint interval.`;
+  $('xotable').innerHTML = '<tr><th>Tokens</th><th>Recompute</th><th>Restore</th><th>Break-even</th></tr>' + rows.map(r =>
+    `<tr><td>${(+r.tokens).toLocaleString('en')}</td><td>${(+r.P).toFixed(2)} s</td><td>${(+r.R).toFixed(2)} s</td><td>${esc(r.f_incremental)}</td></tr>`).join('');
+});
+poll();
+</script>
+</body>
+</html>

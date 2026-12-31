@@ -38,6 +38,8 @@ This area moved quickly in 2026, and **dependency-guided rollback for agents is 
 | [Session State Recovery](https://arxiv.org/abs/2612.00477) (Dec 2026) | Measures what a crashed agent must restore | No selective rollback; no multiple nodes; KV restore not evaluated separately |
 | [AgentRewind](https://arxiv.org/abs/2608.14380), [Planarian](https://arxiv.org/abs/2609.35366) | Restore agent and environment to an earlier point | Rolls back to a point in time rather than by dependency |
 
+**Update, 31 December 2026:** Lancet has now been compared in [docs/lancet.md](docs/lancet.md). After a crash, StateFS kept no more work than log replay in any workload measured ([RESULTS.md](RESULTS.md)), so item 1 is a capability, not a saving. Reconsider this order with your guide.
+
 **Defensible contribution, in order of strength:**
 
 1. **Lost-state recovery across nodes:** a crash on one node leaves *orphans* on others. Find and undo exactly those.
@@ -165,7 +167,7 @@ This creates a real trade-off to measure:
 | **Verify on read** | A mismatch blocks the read, so bad bytes never spread | A hash on every read |
 | **Audit** | The read continues; the observed hash is recorded and compared at the next scan or checkpoint | Lower delay, but damage can spread before detection |
 
-Use verify-on-read for text objects in normal use. Use audit mode for the KV cache, and for every experiment on spreading faults, including B5 and the demo: with verify-on-read, no reader ever sees bad bytes, so observed hashes make no difference. The current code computes the hash during the read in both modes; move it off the read path before measuring the cost of audit mode.
+Use verify-on-read for text objects in normal use. Use audit mode for the KV cache, and for every experiment on spreading faults, including B5 and the demo: with verify-on-read, no reader ever sees bad bytes, so observed hashes make no difference. In audit mode the client hashes the bytes it received, in the background, and the step waits for that hash only when it commits.
 
 ### Capturing dependencies
 
@@ -276,7 +278,9 @@ def repair(model, cache, good_ids, valid_len):
     return model(good_ids[:, valid_len:], cache=cache, use_cache=True)
 ```
 
-There are two ways to find `valid_len`. If the **text** changed, it is the position of the first different token. If the **cache** was corrupted, a hash only identifies a whole segment, so it is the start of the first bad segment (128 tokens in `kv.py`).
+**In the running system** (`apps/w1_kv.py`) the cache is stored as one immutable object per turn, so recovery needs no trimming. A bad segment is rebuilt from the segments before it. If it comes back byte-identical, later segments stay valid; if not, everything computed from it is undone. Checkpoints are incremental for the same reason: only new segments are written.
+
+There are two ways to find `valid_len` when repairing a cache in memory. If the **text** changed, it is the position of the first different token. If the **cache** was corrupted, a hash only identifies a whole segment, so it is the start of the first bad segment (128 tokens in `kv.py`).
 
 Transformers 5.27.1 rejects a positive `crop()` value, although older tutorials use one. **Pin your version:** 5.27.1 already accepts `cache=` and deprecates `past_key_values`. This trick also works only for normal full-attention models, not for sliding-window or recurrent ones.
 
@@ -295,7 +299,7 @@ Let `W` = time to write a checkpoint, `R` = time to restore it, `P` = time to re
 
 > **Checkpointing is worth it only when `f × (P − R) > W`.**
 
-Example with invented numbers: `W` = 0.5 s, `R` = 0.4 s, `P` = 5.4 s gives `f > 0.1`, so checkpoint only if you expect more than one failure per ten intervals. Failures are normally far rarer, so recomputing will probably win. **That is a hypothesis to test, not a result.**
+Example with invented numbers: `W` = 0.5 s, `R` = 0.4 s, `P` = 5.4 s gives `f > 0.1`, so checkpoint only if you expect more than one failure per ten intervals. The guess was that failures are far rarer than that, so recomputing would win. **Measured on Qwen2.5-1.5B, the break-even is much lower** (2.1% at 4,096 tokens, and 0.5% for incremental checkpoints), so the guess does not hold in general: see [RESULTS.md](RESULTS.md).
 
 Two things to include so the comparison is fair:
 
@@ -372,6 +376,8 @@ Use **scripted agents**: the sequence of steps is fixed, the LLM fills in text, 
 | B4 Full checkpoint rollback | Return every node to the last checkpoint |
 | B5 StateFS without observed hashes | Shows what that feature contributes. A coordinator flag (`--no-observed-hash`), run in audit mode |
 
+B1–B4 are coordinator modes (`--rollback`, see `widen()` in `recovery.py`). They get StateFS's own diagnosis of the fault, which favours them. Outside a chat there are no turns to keep, so B2 equals B1.
+
 The LLM in the tests is a deterministic stand-in (`apps/llm.py`), so final answers can be compared exactly. With a real LLM, compare invariants instead (section 12).
 
 **Give B3 saved outputs.** A log replay that re-runs successful LLM calls is a weak opponent, and reviewers will say so.
@@ -388,23 +394,23 @@ StateFS/
     coordinator.py   # RPC handlers + SQLite
     node.py          # object storage, hashing
     graph.py         # tainted(), I1 and I2 checks
-    recovery.py      # mark and plan
+    recovery.py      # mark, plan, baselines B1-B4
     checkpoint.py    # blob store, manifests
     monitor.py       # heartbeats, integrity scans
     kv.py            # KV segments, repair, save/load
     rpc.py           # asyncio streams + msgpack, length-prefixed
     cluster.py       # local processes, restarts
-  apps/        llm.py  w1_chat.py*  w2_research.py  w3_tools.py  w4_shared.py*
-  baselines/   restart.py*  recompute.py*  log_replay.py*  full_rollback.py*   (B5 is a flag)
-  faults/      injector.py  scenarios.yaml*
-  bench/       kv_crossover.py  recovery.py*  plots.py*
-  demo/        index.html*
+  apps/        llm.py  w1_chat.py  w1_kv.py  w2_research.py  w3_tools.py  w4_shared.py  __main__.py
+  faults/      injector.py  scenarios.yaml
+  bench/       kv_crossover.py  recovery.py  overhead.py  plots.py
+  demo/        serve.py  index.html
+  docs/        lancet.md
   tests/       test_graph.py  test_checkpoint.py  test_recovery.py  test_kv.py  test_random_faults.py
+               test_workloads.py  test_deploy.py
   run_tests.sh       # the whole suite, in parallel
-  Dockerfile*  docker-compose.yml*
+  RESULTS.md         # measurements
+  Dockerfile  docker-compose.yml   # not run yet
 ```
-
-`*` = not written yet.
 
 | Need | Choice |
 |---|---|
@@ -419,7 +425,14 @@ StateFS/
 
 ## 10. Week-by-week plan
 
-**Status (29 December 2026):** weeks 2–8 are built and their gates pass on one machine, except Docker Compose (week 3), recorded detection delays (week 4), incremental KV checkpoints in the running system (week 6), the hidden-read test (week 7), and F4 recovery in the running system (week 8). KV repair works and is tested as a library. From week 1, the crossover script is ready but needs a real model, and Lancet still has to be read. From week 9, W2 is done and 100 random F1/F2/F3 faults pass, including pairs of them; F4 is not in that mix.
+**Status (31 December 2026):** everything in this table is built and passes its gate on one machine, except:
+
+- **Docker Compose (week 3):** the files are written but have never been run. The same commands are tested as plain processes.
+- **Real laptops (week 9):** not tried. Nodes can now advertise a host name, but every machine must also reach the checkpoint store's folder.
+- **Lancet (week 1):** compared from an AI-assisted reading. Someone on the team still has to read it.
+- **7-8B models (week 1):** the KV study covers Qwen2.5-1.5B only.
+- **Report (week 12):** not started.
+- **Stretch:** Chandy-Lamport snapshots are not built.
 
 | Week | Build | Gate |
 |---|---|---|
@@ -476,7 +489,7 @@ Run each condition at least 20 times with fixed seeds. Report the median and p95
 |---|---|---|
 | Lancet or a newer paper covers your main claim | **High** | Read it in week 1; lead with multi-node orphans, then whichever of observed hashes and the KV study it does not cover |
 | Re-run LLM steps give different text | High | Greedy decoding and pinned versions; judge by invariants, not identical text |
-| A hidden read bypasses the API | Medium | Workloads get state only through `step`; add a test that fails otherwise (still to do) |
+| A hidden read bypasses the API | Medium | The client refuses direct calls inside a step, and a test checks what every workload step can reach. A step that reads a file or global itself is still not caught at run time |
 | No strong GPU | Medium | Develop on 1.5B; use Kaggle or Colab only for the KV study |
 | Checkpoint pause too long | Medium | Incremental KV; background writes after hashing |
 | Demo looks abstract | High | Build the graph view in section 13 |
